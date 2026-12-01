@@ -30,3 +30,17 @@ You should see a "DONE!" if the tests pass.
   ```
 - bmark.c: runs Viterbi decoder on a loop for the tests 
 
+# Testing the decoded output matches ground truth
+Use branch verilator-and-hamming-testing and run these commands
+```
+cd ece-552-viterbi-decoder/viterb00/test
+
+# produce the decoded files (one per dataset)
+DUMP=1 ./build_bench_hw_vm.sh 1     # -> decoded_gett.dat
+DUMP=1 ./build_bench_hw_vm.sh 2     # -> decoded_toggle.dat
+DUMP=1 ./build_bench_hw_vm.sh 3     # -> decoded_ones.dat
+DUMP=1 ./build_bench_hw_vm.sh 4     # -> decoded_zeros.dat
+
+# compare them all to the ground-truth goldens
+python3 compare_decoded.py
+```
