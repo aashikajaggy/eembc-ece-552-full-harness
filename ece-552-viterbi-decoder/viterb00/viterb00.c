@@ -553,30 +553,28 @@ void tracebackSurvivors(const unsigned int *survivors, n_int ncols,
 /*
  * FUNC: computeACSLoop
  *
- * Drive the frame using the paper's full-mode software/hardware split (Azhar et
- * al., "Viterbi Accelerator for Embedded Processor Datapaths", Fig. 8):
+ * Software Viterbi decode using the paper's full-mode pre-ACS split (Azhar et
+ * al., "Viterbi Accelerator for Embedded Processor Datapaths", Fig. 8), with the
+ * per-column Add-Compare-Select done in software:
  *
- *   1) Pre-ACS stage (software): computeMetricTable() computes the first K-1
- *      (= ENCBITS) metric columns and returns the (K-1)th column. The encoder
- *      ramps up from the single start state over these columns, so they are
- *      cheap and done on the general-purpose datapath, not the accelerator.
- *   2) The (K-1)th column is loaded into the accelerator as initial_metrics.
- *   3) The accelerator computes only the REMAINING columns -- symbols
- *      ENCBITS..MAX_DATA_SIZE-1, i.e. MAX_DATA_SIZE-(K-1) = 339 columns, not
- *      the full 344. Each returns a 32-bit survivor word (one bit per state).
+ *   1) Pre-ACS stage: computeMetricTable() computes the first K-1 (= ENCBITS)
+ *      metric columns and returns the (K-1)th column. The encoder ramps up from
+ *      the single start state over these columns.
+ *   2) The (K-1)th column seeds the ACS metric state.
+ *   3) sw_run_column() computes the REMAINING columns -- symbols
+ *      ENCBITS..MAX_DATA_SIZE-1, i.e. MAX_DATA_SIZE-(K-1) = 339 columns, not the
+ *      full 344. Each returns a 32-bit survivor word (one bit per state).
  *
- * The traceback needs survivor words for ALL columns, so the ENCBITS software
- * survivor words from the pre-ACS stage (computeMetricSurvivors()) are stitched
- * in ahead of the hardware words in g_acs_survivors[].
+ * The traceback needs survivor words for ALL columns, so the ENCBITS pre-ACS
+ * survivor words (computeMetricSurvivors()) are stitched in ahead of the ACS
+ * loop's words in g_acs_survivors[].
  *
- * Build with -DUSE_HW_ACCEL and link hw_driver.cpp + the Verilated model
- * (obj_dir/Vviterbi_accelerator__ALL.a + verilated.o). Without the macro this
- * is a no-op stub so the pure-software build keeps linking.
+ * Build with -DUSE_SW_ACS. Without the macro computeACSLoop is a no-op stub so
+ * the plain software build (ViterbiDecoderIS136) keeps linking.
  */
-#ifdef USE_HW_ACCEL
-#include "hw_driver.h"
+#ifdef USE_SW_ACS
 
-/* hard-decision 2-bit received symbol in RTL bit order:
+/* hard-decision 2-bit received symbol:
  * bit0 = o53 channel (soft bits 5-3), bit1 = o75 channel (soft bits 2-0). */
 static unsigned char hard_symbol(e_s16 ew) {
     n_int b0 = (((ew & 0x38) >> 3) < 4) ? 1 : 0;   /* o53 channel */
@@ -584,49 +582,80 @@ static unsigned char hard_symbol(e_s16 ew) {
     return (unsigned char)((b1 << 1) | b0);
 }
 
-/* Per-stage survivor words from the hardware ACS, for traceback. */
+/* Per-stage survivor words from the ACS, for traceback. */
 static unsigned int g_acs_survivors[MAX_DATA_SIZE];
 
+/* --- software ACS engine -------------------------------------------------- *
+ * One column of Add-Compare-Select over all 32 states: INF predecessors sort
+ * above every finite sum (extended compare), ties go to predecessor A -- the
+ * same math and tie rule as computeMetricTable(). The metric column is held in
+ * g_sw_acc[]. */
+static e_u16               g_sw_acc[NUMSTATES];  /* current path-metric column */
+static const unsigned int *g_sw_otable;          /* latched output table        */
+
+static void sw_init_frame(const unsigned int seed[NUMSTATES], const unsigned int *otab) {
+    n_int d;
+    for (d = 0; d < NUMSTATES; d++) g_sw_acc[d] = (e_u16)seed[d];
+    g_sw_otable = otab;
+}
+
+static unsigned int sw_run_column(unsigned char received) {
+    e_u16 acc_next[NUMSTATES];
+    unsigned int surv = 0;
+    n_int d;
+    for (d = 0; d < NUMSTATES; d++) {
+        n_int input = (d >> 4) & 1;
+        n_int pa = ((d & 0xf) << 1) | 0;
+        n_int pb = ((d & 0xf) << 1) | 1;
+        n_int ea = table_symbol(g_sw_otable, (input << 5) | pa);
+        n_int eb = table_symbol(g_sw_otable, (input << 5) | pb);
+        unsigned ca = (g_sw_acc[pa] == HW_METRIC_INF) ? 0x1FFFFu
+                    : (unsigned)g_sw_acc[pa] + (unsigned)hamming2(ea, received);
+        unsigned cb = (g_sw_acc[pb] == HW_METRIC_INF) ? 0x1FFFFu
+                    : (unsigned)g_sw_acc[pb] + (unsigned)hamming2(eb, received);
+        n_int sv = (cb < ca) ? 1 : 0;            /* ties -> predecessor A */
+        unsigned chosen = sv ? cb : ca;
+        acc_next[d] = (e_u16)((chosen >= HW_METRIC_INF) ? HW_METRIC_INF : chosen);
+        surv |= (unsigned)sv << d;
+    }
+    for (d = 0; d < NUMSTATES; d++) g_sw_acc[d] = acc_next[d];
+    return surv;
+}
+
 void computeACSLoop(e_s16 *EncodedStreamPtr) {
-    unsigned int *otable = computeOutputTable();   /* RTL-convention output table   */
-    e_u16        *seed_col;                         /* (K-1)th metric column (SW)    */
-    unsigned int *sw_surv;                          /* SW survivors, columns 0..K-2  */
-    unsigned int  seed[NUMSTATES];                  /* starting metric column        */
+    unsigned int *otable = computeOutputTable();
+    e_u16        *seed_col;                         /* (K-1)th metric column          */
+    unsigned int *sw_surv;                          /* survivors, columns 0..K-2      */
+    unsigned int  seed[NUMSTATES];                  /* starting metric column         */
     n_int s;
 
-    /* Pre-ACS stage (software): compute the first K-1 (= ENCBITS) metric columns.
+    /* Pre-ACS stage: compute the first K-1 (= ENCBITS) metric columns.
      * computeMetricTable() returns the (K-1)th column and fills g_survivors[] with
      * the survivor words for columns 0..ENCBITS-1. */
     seed_col = computeMetricTable(EncodedStreamPtr);
     sw_surv  = computeMetricSurvivors();
 
-    /* The (K-1)th column becomes the accelerator's initial metric column. Widen
-     * the 16-bit metrics to the driver's word type (INF 0xFFFF maps unchanged). */
     for (s = 0; s < NUMSTATES; s++)
         seed[s] = (unsigned int)seed_col[s];
 
-    hw_init();                     /* construct + reset the model (idempotent)      */
-    hw_init_frame(seed, otable);   /* load_context: (K-1)th column + output table   */
+    sw_init_frame(seed, otable);    /* seed metric column + output table */
 
-    /* Hardware computes the remaining columns: symbols ENCBITS..MAX_DATA_SIZE-1. */
+    /* Compute the remaining columns: symbols ENCBITS..MAX_DATA_SIZE-1. */
     for (s = ENCBITS; s < MAX_DATA_SIZE; s++)
-        g_acs_survivors[s] = hw_run_column(hard_symbol(EncodedStreamPtr[s]));
+        g_acs_survivors[s] = sw_run_column(hard_symbol(EncodedStreamPtr[s]));
 
-    /* Stitch the pre-ACS software survivor words in for columns 0..ENCBITS-1 so
-     * the traceback sees a complete MAX_DATA_SIZE-column survivor array. */
+    /* Stitch the pre-ACS survivor words in for columns 0..ENCBITS-1 so the
+     * traceback sees a complete MAX_DATA_SIZE-column survivor array. */
     for (s = 0; s < ENCBITS; s++)
         g_acs_survivors[s] = sw_surv[s];
-
-    /* Model stays alive for the next frame (hw_init is idempotent, hw_init_frame
-     * re-seeds). Caller runs hw_final() once when completely done. */
 }
 
-/* Traceback the survivor words the hardware just produced into DecodedStreamPtr
- * (golden layout). Call after computeACSLoop() for the same frame. */
+/* Traceback the survivor words into DecodedStreamPtr (golden layout).
+ * Call after computeACSLoop() for the same frame. */
 void tracebackACSSurvivors(e_s16 *DecodedStreamPtr) {
     tracebackSurvivors(g_acs_survivors, MAX_DATA_SIZE, DecodedStreamPtr);
 }
 #else
-void computeACSLoop(e_s16 *EncodedStreamPtr) { (void)EncodedStreamPtr; /* HW accelerator not built */ }
-void tracebackACSSurvivors(e_s16 *DecodedStreamPtr) { (void)DecodedStreamPtr; /* HW accelerator not built */ }
+void computeACSLoop(e_s16 *EncodedStreamPtr) { (void)EncodedStreamPtr; /* software ACS not built */ }
+void tracebackACSSurvivors(e_s16 *DecodedStreamPtr) { (void)DecodedStreamPtr; /* software ACS not built */ }
 #endif
