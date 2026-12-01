@@ -41,6 +41,10 @@ mkdir -p "$BUILD"
 # EEMBC harness include dirs (mirrors test/makefile 'bench' target) + hamming CRC check
 INC=(-I "$SRCDIR" -I "$SRCDIR/datasets" -I "$SRCDIR/.." -I "$TELECOM" -I "$THLITE/x86/al" -I "$THLITE/src")
 DEF=(-DUSE_HW_ACCEL -DDATA_$DATA -DNON_INTRUSIVE_CRC_CHECK)
+# DUMP=1 ./build_bench_hw_vm.sh <DATA>  also writes the decoded output to
+# decoded_<set>.dat (golden .dat format) in this dir; compare it with
+# compare_decoded.py against the ground-truth golden.
+[ "${DUMP:-0}" = 1 ] && DEF+=(-DDUMP_DECODED)
 
 echo "verilator      : $(verilator --version)"
 echo "th_lite        : $THLITE"

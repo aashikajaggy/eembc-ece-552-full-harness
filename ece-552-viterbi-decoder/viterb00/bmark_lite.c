@@ -10,6 +10,9 @@
 #include "algo.h"
 #include "thlib.h"
 #include <ctype.h> /* isprintf */
+#ifdef DUMP_DECODED
+#include <stdio.h>  /* fopen/fprintf for the decoded-output dump */
+#endif
 
 /****************************************************************************/
 /* Test Component Definition Structure                                      */
@@ -222,6 +225,32 @@ int t_run_test( TCDef *tcdef,int argc, const char *argv[] )
 #endif
 
 	}
+
+#ifdef DUMP_DECODED
+   /* Write the decoded output to a file in the golden .dat format so it can be
+    * diffed directly against datasets/<set>_golden*.dat, independently of the
+    * harness CRC check. The file lands in the current working directory. */
+   {
+#if   defined(DATA_1)
+       const char *decfile = "decoded_gett.dat";
+#elif defined(DATA_2)
+       const char *decfile = "decoded_toggle.dat";
+#elif defined(DATA_3)
+       const char *decfile = "decoded_ones.dat";
+#else
+       const char *decfile = "decoded_zeros.dat";
+#endif
+       FILE *df = fopen(decfile, "w");
+       if (df) {
+           for (i = 0; i < MAX_DATA_SIZE/16+1; i++)
+               fprintf(df, "0x%04x,\n", (unsigned)(DataBits[i] & 0xffff));
+           fclose(df);
+           th_printf(">> decoded output written to %s\n", decfile);
+       } else {
+           th_printf(">> DUMP_DECODED: could not open %s for writing\n", decfile);
+       }
+   }
+#endif
 
    return	th_report_results(tcdef,EXPECTED_CRC);
 
