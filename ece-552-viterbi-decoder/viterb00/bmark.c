@@ -217,7 +217,7 @@ int t_run_test( size_t iterations, int argc, const char* argv[] )
        /* Traceback those survivor words into DataBits for the golden check. */
        tracebackACSSurvivors(DataBits);
        /* Original Viterbi Error Decoder function from the benchmark */
-       //ViterbiDecoderIS136(BranchWords, DataBits);
+       /*ViterbiDecoderIS136(BranchWords, DataBits);*/
    }
 
    results.duration   = th_signal_finished();  /* signal that we are finished */

@@ -498,7 +498,7 @@ e_u16 *computeMetricTable(e_s16 *EncodedStreamPtr) {
  * DESC: Standard survivor-memory traceback over the RTL/accelerator survivor
  * words. survivors[c] bit s is the ACS decision for destination state s at
  * column c: 0 -> predecessor {s[3:0],0}, 1 -> predecessor {s[3:0],1}. This is
- * exactly what the hardware's survivors[] / getACSSurvivors() produces.
+ * exactly what the hardware's survivors[] produces.
  *
  * The trellis wiring is the RTL convention  dst = (src >> 1) | (bit << 4), so:
  *   - the information bit decoded on arrival at state d is  d >> 4  (its MSB);
@@ -553,10 +553,21 @@ void tracebackSurvivors(const unsigned int *survivors, n_int ncols,
 /*
  * FUNC: computeACSLoop
  *
- * Drive the Verilator-compiled viterbi_accelerator across a whole frame: one
- * hardware ACS column per received symbol (MAX_DATA_SIZE = 344 stages). Each
- * column returns a 32-bit survivor word (one bit per destination state), stored
- * in g_acs_survivors[] for the traceback.
+ * Drive the frame using the paper's full-mode software/hardware split (Azhar et
+ * al., "Viterbi Accelerator for Embedded Processor Datapaths", Fig. 8):
+ *
+ *   1) Pre-ACS stage (software): computeMetricTable() computes the first K-1
+ *      (= ENCBITS) metric columns and returns the (K-1)th column. The encoder
+ *      ramps up from the single start state over these columns, so they are
+ *      cheap and done on the general-purpose datapath, not the accelerator.
+ *   2) The (K-1)th column is loaded into the accelerator as initial_metrics.
+ *   3) The accelerator computes only the REMAINING columns -- symbols
+ *      ENCBITS..MAX_DATA_SIZE-1, i.e. MAX_DATA_SIZE-(K-1) = 339 columns, not
+ *      the full 344. Each returns a 32-bit survivor word (one bit per state).
+ *
+ * The traceback needs survivor words for ALL columns, so the ENCBITS software
+ * survivor words from the pre-ACS stage (computeMetricSurvivors()) are stitched
+ * in ahead of the hardware words in g_acs_survivors[].
  *
  * Build with -DUSE_HW_ACCEL and link hw_driver.cpp + the Verilated model
  * (obj_dir/Vviterbi_accelerator__ALL.a + verilated.o). Without the macro this
@@ -575,25 +586,36 @@ static unsigned char hard_symbol(e_s16 ew) {
 
 /* Per-stage survivor words from the hardware ACS, for traceback. */
 static unsigned int g_acs_survivors[MAX_DATA_SIZE];
-unsigned int *getACSSurvivors(void) { return g_acs_survivors; }
 
 void computeACSLoop(e_s16 *EncodedStreamPtr) {
-    unsigned int *otable = computeOutputTable();   /* RTL-convention output table */
-    unsigned int seed[NUMSTATES];                  /* starting metric column       */
+    unsigned int *otable = computeOutputTable();   /* RTL-convention output table   */
+    e_u16        *seed_col;                         /* (K-1)th metric column (SW)    */
+    unsigned int *sw_surv;                          /* SW survivors, columns 0..K-2  */
+    unsigned int  seed[NUMSTATES];                  /* starting metric column        */
     n_int s;
 
-    /* Initial metric column: the encoder starts in state 0, so state 0 has
-     * metric 0 and every other state is unreachable (INF). This is exactly the
-     * column computeMetricTable() initializes 'acc' to before its first stage. */
+    /* Pre-ACS stage (software): compute the first K-1 (= ENCBITS) metric columns.
+     * computeMetricTable() returns the (K-1)th column and fills g_survivors[] with
+     * the survivor words for columns 0..ENCBITS-1. */
+    seed_col = computeMetricTable(EncodedStreamPtr);
+    sw_surv  = computeMetricSurvivors();
+
+    /* The (K-1)th column becomes the accelerator's initial metric column. Widen
+     * the 16-bit metrics to the driver's word type (INF 0xFFFF maps unchanged). */
     for (s = 0; s < NUMSTATES; s++)
-        seed[s] = (s == 0) ? 0u : (unsigned int)HW_METRIC_INF;
+        seed[s] = (unsigned int)seed_col[s];
 
-    hw_init();                     /* construct + reset the model (idempotent)     */
-    hw_init_frame(seed, otable);   /* load_context: seed metrics + output table    */
+    hw_init();                     /* construct + reset the model (idempotent)      */
+    hw_init_frame(seed, otable);   /* load_context: (K-1)th column + output table   */
 
-    for (s = 0; s < MAX_DATA_SIZE; s++)            /* the 344-stage ACS loop       */
-        // each entry in the array is 344 bits
+    /* Hardware computes the remaining columns: symbols ENCBITS..MAX_DATA_SIZE-1. */
+    for (s = ENCBITS; s < MAX_DATA_SIZE; s++)
         g_acs_survivors[s] = hw_run_column(hard_symbol(EncodedStreamPtr[s]));
+
+    /* Stitch the pre-ACS software survivor words in for columns 0..ENCBITS-1 so
+     * the traceback sees a complete MAX_DATA_SIZE-column survivor array. */
+    for (s = 0; s < ENCBITS; s++)
+        g_acs_survivors[s] = sw_surv[s];
 
     /* Model stays alive for the next frame (hw_init is idempotent, hw_init_frame
      * re-seeds). Caller runs hw_final() once when completely done. */
@@ -606,6 +628,5 @@ void tracebackACSSurvivors(e_s16 *DecodedStreamPtr) {
 }
 #else
 void computeACSLoop(e_s16 *EncodedStreamPtr) { (void)EncodedStreamPtr; /* HW accelerator not built */ }
-unsigned int *getACSSurvivors(void) { return 0; /* HW accelerator not built */ }
 void tracebackACSSurvivors(e_s16 *DecodedStreamPtr) { (void)DecodedStreamPtr; /* HW accelerator not built */ }
 #endif

@@ -54,7 +54,6 @@ void tracebackSurvivors(const unsigned int *survivors, n_int ncols,
 
 // Hardware ACS functionality
 void          computeACSLoop(e_s16 *EncodedStreamPtr);
-unsigned int *getACSSurvivors(void);
 void          tracebackACSSurvivors(e_s16 *DecodedStreamPtr);
 
 #endif /* __ALGO_H */
